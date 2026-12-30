@@ -58,14 +58,33 @@ static void proxy_log(const char *tag, DWORD a, DWORD b)
     CloseHandle(h);
 }
 
+/* Read one byte only if it is in committed, private, readable memory.  Each
+ * byte is validated on its own page, so a stub that starts near the end of a
+ * page and whose faulting byte lands in the next page (or a stub starting at
+ * the first byte of a page whose predecessor is uncommitted) is handled
+ * without depending on page alignment. */
+static int veh_read_private_byte(const BYTE *a, BYTE *out)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+
+    if (VirtualQuery((LPCVOID)a, &mbi, sizeof(mbi)) != sizeof(mbi))
+        return 0;
+    if (mbi.Type != MEM_PRIVATE)
+        return 0;
+    if ((mbi.State & MEM_COMMIT) == 0)
+        return 0;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+        return 0;
+    *out = *a;
+    return 1;
+}
+
 /* ---------- VEH: only the injected-x64-stub signature ---------- */
 static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
 {
     PEXCEPTION_RECORD er;
     PCONTEXT          c;
     BYTE             *p;
-    MEMORY_BASIC_INFORMATION mbi;
-
     if (ep == NULL)
         return EXCEPTION_CONTINUE_SEARCH;
     er = ep->ExceptionRecord;
@@ -76,24 +95,26 @@ static LONG CALLBACK veh_handler(PEXCEPTION_POINTERS ep)
         return EXCEPTION_CONTINUE_SEARCH;
 
     p = (BYTE *)(DWORD_PTR)c->Eip;
-    if ((DWORD_PTR)p < 0x10000)
-        return EXCEPTION_CONTINUE_SEARCH;
-
-    if (VirtualQuery(p - 8, &mbi, sizeof(mbi)) != sizeof(mbi))
-        return EXCEPTION_CONTINUE_SEARCH;
-    /* anonymous/private memory, not a loaded module's image */
-    if (mbi.Type != MEM_PRIVATE)
-        return EXCEPTION_CONTINUE_SEARCH;
-    if ((mbi.State & MEM_COMMIT) == 0)
+    if ((DWORD_PTR)p < 0x10006)   /* leaves room for p - 6, avoids underflow */
         return EXCEPTION_CONTINUE_SEARCH;
 
     /* x64 stub executed as x86:
-     *   ...48 B8 <imm32>  [EIP: FB = STI -> #GP(MODE)]
-     * Only this exact pattern is handled. */
-    if (p[0] != 0xFB)
-        return EXCEPTION_CONTINUE_SEARCH;
-    if (p[-6] != 0x48 || p[-5] != 0xB8)
-        return EXCEPTION_CONTINUE_SEARCH;
+     *   48 B8 <imm32>  [EIP: FB = STI -> #GP(MODE)]
+     * Only this exact pattern is handled.  Every byte is read through
+     * veh_read_private_byte, which validates its own page: the blob may
+     * start at the first byte of a committed page (previous page reserved or
+     * uncommitted) or just before a page boundary (p-6/p-5 on the previous
+     * page while p is on the next). */
+    {
+        BYTE b0, bm6, bm5;
+        if (!veh_read_private_byte(p, &b0) || b0 != 0xFB)
+            return EXCEPTION_CONTINUE_SEARCH;
+        if (!veh_read_private_byte(p - 6, &bm6) ||
+            !veh_read_private_byte(p - 5, &bm5))
+            return EXCEPTION_CONTINUE_SEARCH;
+        if (bm6 != 0x48 || bm5 != 0xB8)
+            return EXCEPTION_CONTINUE_SEARCH;
+    }
 
     InterlockedIncrement(&g_hits);
     proxy_log("VEH:x64-stub-stop-eip", (DWORD)(DWORD_PTR)p, (DWORD)g_hits);
